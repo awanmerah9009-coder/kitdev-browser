@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -20,41 +21,66 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import com.kitedev.browser.bridge.DevToolsBridge
+import com.kitedev.browser.model.AppEnvironmentInfo
+import com.kitedev.browser.model.ApplicationSubTab
 import com.kitedev.browser.model.AutomationSnippet
 import com.kitedev.browser.model.BrowserTab
 import com.kitedev.browser.model.ConsoleEntry
 import com.kitedev.browser.model.ConsoleLevel
 import com.kitedev.browser.model.DevToolsSection
+import com.kitedev.browser.model.DomNode
+import com.kitedev.browser.model.InspectedElement
 import com.kitedev.browser.model.NetworkEntry
+import com.kitedev.browser.model.NetworkFilter
+import com.kitedev.browser.model.SourceAsset
 import com.kitedev.browser.model.StorageEntry
+import com.kitedev.browser.model.WsMessage
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.net.HttpURLConnection
+import java.net.URL
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.Executors
 
 class BrowserViewModel : ViewModel() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newCachedThreadPool()
     private val webViews = mutableMapOf<String, WebView>()
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+    private fun nowTime(): String = LocalTime.now().format(timeFormatter)
 
     val tabs = mutableStateListOf<BrowserTab>()
     var activeTabId by mutableStateOf("")
         private set
 
     var urlInput by mutableStateOf("https://example.com")
+    var isUrlBarFocused by mutableStateOf(false)
+
     var isDevToolsOpen by mutableStateOf(false)
-    var activeDevToolsSection by mutableStateOf(DevToolsSection.CONSOLE)
-    var devToolsWidthDp by mutableFloatStateOf(300f)
+    var activeDevToolsSection by mutableStateOf(DevToolsSection.ELEMENTS)
+    var devToolsWidthDp by mutableFloatStateOf(240f)
+
+    var networkFilter by mutableStateOf(NetworkFilter.ALL)
+    var selectedNetworkId by mutableStateOf<String?>(null)
+    var appSubTab by mutableStateOf(ApplicationSubTab.LOCAL_STORAGE)
 
     var showTabSheet by mutableStateOf(false)
     var showAutomationDialog by mutableStateOf(false)
 
     val consoleLogs = mutableStateMapOf<String, MutableList<ConsoleEntry>>()
     val networkLogs = mutableStateMapOf<String, MutableList<NetworkEntry>>()
-    val domSnapshots = mutableStateMapOf<String, String>()
+    val domTrees = mutableStateMapOf<String, DomNode?>()
+    val inspectedElements = mutableStateMapOf<String, InspectedElement?>()
+    val isPickerActive = mutableStateMapOf<String, Boolean>()
+    val sourcesByTab = mutableStateMapOf<String, List<SourceAsset>>()
+    var selectedSourceContent by mutableStateOf("")
+    var selectedSourceTitle by mutableStateOf("")
+    var isLoadingSource by mutableStateOf(false)
+
     val storageSnapshots = mutableStateMapOf<String, List<StorageEntry>>()
+    val appInfoByTab = mutableStateMapOf<String, AppEnvironmentInfo>()
 
     var automationCode by mutableStateOf(DEFAULT_PRESETS.first().code)
     var automationOutput by mutableStateOf("")
@@ -92,17 +118,54 @@ class BrowserViewModel : ViewModel() {
             addJavascriptInterface(
                 DevToolsBridge(
                     tabId = tabId,
+                    onUrlChanged = { id, newUrl, newTitle ->
+                        mainHandler.post {
+                            updateTab(id) {
+                                it.copy(
+                                    url = newUrl,
+                                    title = newTitle.ifBlank { it.title },
+                                    canGoBack = webViews[id]?.canGoBack() == true,
+                                    canGoForward = webViews[id]?.canGoForward() == true
+                                )
+                            }
+                            if (id == activeTabId && !isUrlBarFocused) {
+                                urlInput = newUrl
+                            }
+                        }
+                    },
                     onConsole = { id, level, msg ->
                         appendConsole(id, parseConsoleLevel(level), msg)
                     },
-                    onNetwork = { id, method, url, status, duration, type ->
-                        appendNetwork(id, NetworkEntry(method = method, url = url, status = status, durationMs = duration, type = type))
+                    onNetworkEvent = { id, jsonEvent ->
+                        handleNetworkBridgeEvent(id, jsonEvent)
+                    },
+                    onWsMessage = { id, requestKey, direction, data ->
+                        appendWsFrame(id, requestKey, direction, data)
                     },
                     onDomSnapshot = { id, jsonTree ->
-                        mainHandler.post { domSnapshots[id] = formatDomTree(jsonTree) }
+                        val parsed = parseDomNode(jsonTree)
+                        mainHandler.post { domTrees[id] = parsed }
+                    },
+                    onElementInspected = { id, jsonEl ->
+                        val parsed = parseInspectedElement(jsonEl)
+                        mainHandler.post {
+                            inspectedElements[id] = parsed
+                            isPickerActive[id] = false
+                            activeDevToolsSection = DevToolsSection.ELEMENTS
+                            isDevToolsOpen = true
+                        }
+                    },
+                    onSourcesSnapshot = { id, jsonSources ->
+                        val parsed = parseSourcesList(jsonSources)
+                        mainHandler.post { sourcesByTab[id] = parsed }
                     },
                     onStorageSnapshot = { id, jsonStorage ->
-                        mainHandler.post { storageSnapshots[id] = parseStorageEntries(jsonStorage) }
+                        val parsed = parseStorageEntries(jsonStorage)
+                        mainHandler.post { storageSnapshots[id] = parsed }
+                    },
+                    onAppInfoSnapshot = { id, jsonInfo ->
+                        val parsed = parseAppInfo(jsonInfo)
+                        mainHandler.post { appInfoByTab[id] = parsed }
                     }
                 ),
                 DevToolsBridge.BRIDGE_NAME
@@ -119,14 +182,32 @@ class BrowserViewModel : ViewModel() {
                             canGoForward = view?.canGoForward() == true
                         )
                     }
-                    if (tabId == activeTabId) {
+                    if (tabId == activeTabId && !isUrlBarFocused) {
                         urlInput = currentUrl
                     }
                     view?.evaluateJavascript(DevToolsBridge.INJECT_HOOK_SCRIPT, null)
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    val updatedUrl = url ?: return
+                    updateTab(tabId) {
+                        it.copy(
+                            url = updatedUrl,
+                            canGoBack = view?.canGoBack() == true,
+                            canGoForward = view?.canGoForward() == true
+                        )
+                    }
+                    if (tabId == activeTabId && !isUrlBarFocused) {
+                        urlInput = updatedUrl
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     view?.evaluateJavascript(DevToolsBridge.INJECT_HOOK_SCRIPT, null)
+                    if (isDevToolsOpen && tabId == activeTabId) {
+                        view?.evaluateJavascript("window.__kitedevObserveDom && window.__kitedevObserveDom(true);", null)
+                    }
                     updateTab(tabId) {
                         it.copy(
                             url = url ?: it.url,
@@ -137,8 +218,11 @@ class BrowserViewModel : ViewModel() {
                             canGoForward = view?.canGoForward() == true
                         )
                     }
+                    if (tabId == activeTabId && !isUrlBarFocused && !url.isNullOrBlank()) {
+                        urlInput = url
+                    }
                     if (isDevToolsOpen && tabId == activeTabId) {
-                        refreshDevToolsSnapshots()
+                        mainHandler.postDelayed({ refreshDevToolsSnapshots() }, 350)
                     }
                 }
 
@@ -146,17 +230,24 @@ class BrowserViewModel : ViewModel() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
-                    if (request != null && request.isForMainFrame) {
-                        appendNetwork(
-                            tabId,
-                            NetworkEntry(
-                                method = request.method ?: "GET",
-                                url = request.url.toString(),
-                                status = "DOC",
-                                durationMs = 0L,
-                                type = "document"
+                    if (request != null) {
+                        val reqUrl = request.url.toString()
+                        val resType = guessResourceType(reqUrl, request.isForMainFrame)
+                        if (request.isForMainFrame || resType != "other") {
+                            val headersMap = request.requestHeaders?.toMap() ?: emptyMap()
+                            appendNetwork(
+                                tabId,
+                                NetworkEntry(
+                                    method = request.method ?: "GET",
+                                    url = reqUrl,
+                                    status = if (request.isForMainFrame) "DOC" else "RES",
+                                    durationMs = 0L,
+                                    type = resType,
+                                    requestHeaders = headersMap,
+                                    timestamp = nowTime()
+                                )
                             )
-                        )
+                        }
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -197,6 +288,8 @@ class BrowserViewModel : ViewModel() {
     fun navigateToInput(rawInput: String) {
         val target = normalizeUrlOrSearch(rawInput)
         urlInput = target
+        selectedNetworkId = null
+        inspectedElements[activeTabId] = null
         webViews[activeTabId]?.loadUrl(target)
     }
 
@@ -230,6 +323,7 @@ class BrowserViewModel : ViewModel() {
     fun selectTab(tabId: String) {
         activeTabId = tabId
         urlInput = activeTab?.url ?: ""
+        selectedNetworkId = null
         showTabSheet = false
         if (isDevToolsOpen) {
             refreshDevToolsSnapshots()
@@ -246,8 +340,11 @@ class BrowserViewModel : ViewModel() {
         webViews.remove(tabId)?.destroy()
         consoleLogs.remove(tabId)
         networkLogs.remove(tabId)
-        domSnapshots.remove(tabId)
+        domTrees.remove(tabId)
+        inspectedElements.remove(tabId)
+        sourcesByTab.remove(tabId)
         storageSnapshots.remove(tabId)
+        appInfoByTab.remove(tabId)
 
         if (activeTabId == tabId) {
             val nextIdx = (idx - 1).coerceAtLeast(0)
@@ -257,25 +354,115 @@ class BrowserViewModel : ViewModel() {
 
     fun toggleDevTools() {
         isDevToolsOpen = !isDevToolsOpen
+        val wv = webViews[activeTabId]
+        wv?.evaluateJavascript(DevToolsBridge.INJECT_HOOK_SCRIPT, null)
+        wv?.evaluateJavascript("window.__kitedevObserveDom && window.__kitedevObserveDom(${isDevToolsOpen});", null)
         if (isDevToolsOpen) {
             refreshDevToolsSnapshots()
+        } else {
+            isPickerActive[activeTabId] = false
+            wv?.evaluateJavascript("window.__kitedevPicker = false;", null)
         }
     }
 
     fun closeDevTools() {
         isDevToolsOpen = false
+        isPickerActive[activeTabId] = false
+        val wv = webViews[activeTabId]
+        wv?.evaluateJavascript("window.__kitedevPicker = false; window.__kitedevObserveDom && window.__kitedevObserveDom(false);", null)
     }
 
     fun resizeDevToolsBy(deltaDp: Float, maxWidthDp: Float) {
-        // Dragging the left handle leftward increases right-panel width
-        val next = (devToolsWidthDp - deltaDp).coerceIn(220f, maxWidthDp.coerceAtLeast(260f))
+        val next = (devToolsWidthDp - deltaDp).coerceIn(180f, maxWidthDp.coerceAtLeast(220f))
         devToolsWidthDp = next
     }
 
     fun refreshDevToolsSnapshots() {
         val wv = webViews[activeTabId] ?: return
-        wv.evaluateJavascript(DevToolsBridge.INSPECT_DOM_SCRIPT, null)
-        wv.evaluateJavascript(DevToolsBridge.INSPECT_STORAGE_SCRIPT, null)
+        wv.evaluateJavascript(DevToolsBridge.INJECT_HOOK_SCRIPT, null)
+        wv.evaluateJavascript(
+            """
+            window.__kitedevObserveDom && window.__kitedevObserveDom(true);
+            window.__kitedevPushDom && window.__kitedevPushDom();
+            window.__kitedevPushSources && window.__kitedevPushSources();
+            window.__kitedevPushStorageAndApp && window.__kitedevPushStorageAndApp();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    fun inspectDomPath(path: String) {
+        val wv = webViews[activeTabId] ?: return
+        wv.evaluateJavascript("window.__kitedevInspectPath && window.__kitedevInspectPath(${JSONObject.quote(path)});", null)
+    }
+
+    fun togglePicker() {
+        val wv = webViews[activeTabId] ?: return
+        val next = !(isPickerActive[activeTabId] ?: false)
+        isPickerActive[activeTabId] = next
+        wv.evaluateJavascript(DevToolsBridge.INJECT_HOOK_SCRIPT, null)
+        wv.evaluateJavascript("window.__kitedevPicker = $next;", null)
+    }
+
+    fun loadSourceAsset(asset: SourceAsset) {
+        selectedSourceTitle = asset.label
+        if (asset.inlineContent.isNotEmpty()) {
+            selectedSourceContent = asset.inlineContent
+            isLoadingSource = false
+            return
+        }
+        isLoadingSource = true
+        selectedSourceContent = "Loading ${asset.url}..."
+        ioExecutor.execute {
+            val content = try {
+                val conn = (URL(asset.url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                conn.inputStream.bufferedReader().use { it.readText().take(40000) }
+            } catch (e: Exception) {
+                "Unable to fetch source (${e.message ?: "error"}).\nURL: ${asset.url}"
+            }
+            mainHandler.post {
+                selectedSourceContent = content
+                isLoadingSource = false
+            }
+        }
+    }
+
+    fun clearSourcePreview() {
+        selectedSourceTitle = ""
+        selectedSourceContent = ""
+    }
+
+    fun setStorageEntry(scope: String, key: String, value: String) {
+        val wv = webViews[activeTabId] ?: return
+        val qKey = JSONObject.quote(key)
+        val qVal = JSONObject.quote(value)
+        val js = when (scope) {
+            "sessionStorage" -> "sessionStorage.setItem($qKey, $qVal);"
+            "cookie" -> "document.cookie = $qKey + '=' + encodeURIComponent($qVal) + '; path=/';"
+            else -> "localStorage.setItem($qKey, $qVal);"
+        }
+        wv.evaluateJavascript(js) { refreshDevToolsSnapshots() }
+    }
+
+    fun deleteStorageEntry(scope: String, key: String) {
+        val wv = webViews[activeTabId] ?: return
+        val qKey = JSONObject.quote(key)
+        val js = when (scope) {
+            "sessionStorage" -> "sessionStorage.removeItem($qKey);"
+            "cookie" -> "document.cookie = $qKey + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';"
+            else -> "localStorage.removeItem($qKey);"
+        }
+        wv.evaluateJavascript(js) { refreshDevToolsSnapshots() }
+    }
+
+    fun clearAllCookies() {
+        CookieManager.getInstance().removeAllCookies {
+            refreshDevToolsSnapshots()
+        }
     }
 
     fun clearConsole() {
@@ -284,53 +471,110 @@ class BrowserViewModel : ViewModel() {
 
     fun clearNetwork() {
         networkLogs[activeTabId] = mutableListOf()
+        selectedNetworkId = null
     }
 
+    // CSP-SAFE Console REPL (NO eval() or new Function()!)
     fun evaluateConsoleCommand(command: String) {
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return
         appendConsole(activeTabId, ConsoleLevel.INFO, "> $trimmed")
         val wv = webViews[activeTabId] ?: return
-        val wrapped = """
+
+        val exprWrapped = """
             (function() {
               try {
-                var __res = eval(${JSONObject.quote(trimmed)});
-                return typeof __res === 'object' ? JSON.stringify(__res) : String(__res);
+                var __r = ($trimmed);
+                var __s = (__r === undefined) ? 'undefined' : (typeof __r === 'object' ? JSON.stringify(__r, null, 2) : String(__r));
+                return JSON.stringify({ ok: true, value: __s });
               } catch (e) {
-                return 'Error: ' + e.message;
+                return JSON.stringify({ ok: false, error: e && e.message ? e.message : String(e) });
               }
             })();
         """.trimIndent()
-        wv.evaluateJavascript(wrapped) { rawResult ->
-            val cleaned = cleanJsResult(rawResult)
-            val level = if (cleaned.startsWith("Error:")) ConsoleLevel.ERROR else ConsoleLevel.RESULT
-            appendConsole(activeTabId, level, cleaned)
+
+        wv.evaluateJavascript(exprWrapped) { rawResult ->
+            if (rawResult == null || rawResult == "null") {
+                // Fallback for statements (e.g. `const a = 1; console.log(a);`) directly in Blink engine
+                val stmtWrapped = """
+                    (function() {
+                      try {
+                        $trimmed
+                        return JSON.stringify({ ok: true, value: 'executed' });
+                      } catch (e) {
+                        return JSON.stringify({ ok: false, error: e && e.message ? e.message : String(e) });
+                      }
+                    })();
+                """.trimIndent()
+                wv.evaluateJavascript(stmtWrapped) { stmtRaw ->
+                    reportConsoleEvalResult(stmtRaw)
+                }
+            } else {
+                reportConsoleEvalResult(rawResult)
+            }
         }
     }
 
+    private fun reportConsoleEvalResult(rawResult: String?) {
+        val decoded = cleanJsResult(rawResult)
+        try {
+            val obj = JSONObject(decoded)
+            if (obj.optBoolean("ok", false)) {
+                appendConsole(activeTabId, ConsoleLevel.RESULT, obj.optString("value", "undefined"))
+            } else {
+                appendConsole(activeTabId, ConsoleLevel.ERROR, obj.optString("error", "Error"))
+            }
+        } catch (_: Exception) {
+            appendConsole(activeTabId, ConsoleLevel.RESULT, decoded)
+        }
+    }
+
+    // CSP-SAFE JS Automation (executes directly in Blink WebView context via evaluateJavascript—NO eval/new Function!)
     fun runAutomationScript(script: String) {
         val wv = webViews[activeTabId] ?: return
         isRunningAutomation = true
         automationOutput = "Running script..."
-        val wrapped = """
+
+        val directWrapped = """
             (function() {
               try {
-                var __fn = new Function(${JSONObject.quote(script)});
-                var __out = __fn();
-                return JSON.stringify({ ok: true, value: __out === undefined ? 'undefined (completed)' : __out });
+                var __out = (function() {
+                  $script
+                })();
+                if (__out && typeof __out.then === 'function') {
+                  __out.then(function(resolved) {
+                    if (window.${DevToolsBridge.BRIDGE_NAME}) {
+                      var s = typeof resolved === 'object' ? JSON.stringify(resolved, null, 2) : String(resolved);
+                      window.${DevToolsBridge.BRIDGE_NAME}.logConsole('RESULT', '[Async Automation] ' + s);
+                    }
+                  }).catch(function(err) {
+                    if (window.${DevToolsBridge.BRIDGE_NAME}) {
+                      window.${DevToolsBridge.BRIDGE_NAME}.logConsole('ERROR', '[Async Automation] ' + (err && err.message ? err.message : String(err)));
+                    }
+                  });
+                  return JSON.stringify({ ok: true, value: 'Async Promise started (resolved output will appear in Console)' });
+                }
+                var __valStr = __out === undefined ? 'undefined (completed)' : (typeof __out === 'object' ? JSON.stringify(__out, null, 2) : String(__out));
+                return JSON.stringify({ ok: true, value: __valStr });
               } catch (e) {
-                return JSON.stringify({ ok: false, error: e.message || String(e) });
+                return JSON.stringify({ ok: false, error: (e && e.message) ? e.message : String(e) });
               }
             })();
         """.trimIndent()
-        wv.evaluateJavascript(wrapped) { raw ->
+
+        wv.evaluateJavascript(directWrapped) { raw ->
             isRunningAutomation = false
             val decoded = cleanJsResult(raw)
+            if (decoded == "undefined" || raw == null || raw == "null") {
+                automationOutput = "Error: Syntax error in script (unable to parse)."
+                appendConsole(activeTabId, ConsoleLevel.ERROR, "[Automation] Syntax error in script.")
+                return@evaluateJavascript
+            }
             try {
                 val obj = JSONObject(decoded)
                 if (obj.optBoolean("ok", false)) {
-                    val valueStr = obj.opt("value")?.toString() ?: "completed"
-                    automationOutput = "Success: $valueStr"
+                    val valueStr = obj.optString("value", "completed")
+                    automationOutput = valueStr
                     appendConsole(activeTabId, ConsoleLevel.RESULT, "[Automation] $valueStr")
                 } else {
                     val errStr = obj.optString("error", "Unknown error")
@@ -342,6 +586,60 @@ class BrowserViewModel : ViewModel() {
                 appendConsole(activeTabId, ConsoleLevel.RESULT, "[Automation] $decoded")
             }
             if (isDevToolsOpen) refreshDevToolsSnapshots()
+        }
+    }
+
+    private fun handleNetworkBridgeEvent(tabId: String, jsonEvent: String) {
+        try {
+            val obj = JSONObject(jsonEvent)
+            val key = obj.optString("requestKey", "")
+            val reqHeaders = jsonObjToMap(obj.optJSONObject("requestHeaders"))
+            val resHeaders = jsonObjToMap(obj.optJSONObject("responseHeaders"))
+            val entry = NetworkEntry(
+                requestKey = key,
+                method = obj.optString("method", "GET"),
+                url = obj.optString("url", ""),
+                status = obj.optString("status", ""),
+                durationMs = obj.optLong("durationMs", 0L),
+                type = obj.optString("type", "fetch"),
+                sizeBytes = obj.optLong("sizeBytes", 0L),
+                requestHeaders = reqHeaders,
+                responseHeaders = resHeaders,
+                requestPayload = obj.optString("requestPayload", ""),
+                responsePreview = obj.optString("responsePreview", ""),
+                timestamp = nowTime()
+            )
+            mainHandler.post {
+                val list = networkLogs[tabId]?.toMutableList() ?: mutableListOf()
+                val existingIdx = if (key.isNotEmpty()) list.indexOfFirst { it.requestKey == key } else -1
+                if (existingIdx >= 0) {
+                    val prev = list[existingIdx]
+                    list[existingIdx] = entry.copy(
+                        id = prev.id,
+                        wsMessages = prev.wsMessages,
+                        requestHeaders = if (entry.requestHeaders.isNotEmpty()) entry.requestHeaders else prev.requestHeaders
+                    )
+                } else {
+                    list.add(0, entry)
+                    if (list.size > 250) list.removeAt(list.lastIndex)
+                }
+                networkLogs[tabId] = list
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun appendWsFrame(tabId: String, requestKey: String, direction: String, data: String) {
+        mainHandler.post {
+            val list = networkLogs[tabId]?.toMutableList() ?: mutableListOf()
+            val idx = list.indexOfFirst { it.requestKey == requestKey }
+            if (idx >= 0) {
+                val cur = list[idx]
+                val msg = WsMessage(direction = direction, data = data, timestamp = nowTime())
+                val nextMsgs = (cur.wsMessages + msg).takeLast(120)
+                list[idx] = cur.copy(wsMessages = nextMsgs)
+                networkLogs[tabId] = list
+            }
         }
     }
 
@@ -357,8 +655,8 @@ class BrowserViewModel : ViewModel() {
     private fun appendConsole(tabId: String, level: ConsoleLevel, message: String) {
         mainHandler.post {
             val list = consoleLogs[tabId]?.toMutableList() ?: mutableListOf()
-            list.add(ConsoleEntry(level = level, message = message, timestamp = timeFormat.format(Date())))
-            if (list.size > 250) list.removeAt(0)
+            list.add(ConsoleEntry(level = level, message = message, timestamp = nowTime()))
+            if (list.size > 300) list.removeAt(0)
             consoleLogs[tabId] = list
         }
     }
@@ -367,8 +665,19 @@ class BrowserViewModel : ViewModel() {
         mainHandler.post {
             val list = networkLogs[tabId]?.toMutableList() ?: mutableListOf()
             list.add(0, entry)
-            if (list.size > 200) list.removeAt(list.lastIndex)
+            if (list.size > 250) list.removeAt(list.lastIndex)
             networkLogs[tabId] = list
+        }
+    }
+
+    private fun guessResourceType(url: String, isMainFrame: Boolean): String {
+        if (isMainFrame) return "document"
+        val path = url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".js") || path.endsWith(".mjs") -> "script"
+            path.endsWith(".css") -> "stylesheet"
+            path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".webp") || path.endsWith(".svg") || path.endsWith(".gif") -> "img"
+            else -> "other"
         }
     }
 
@@ -397,27 +706,91 @@ class BrowserViewModel : ViewModel() {
         }
     }
 
-    private fun formatDomTree(jsonStr: String): String {
+    private fun jsonObjToMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val map = linkedMapOf<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = obj.optString(k, "")
+        }
+        return map
+    }
+
+    private fun parseDomNode(jsonStr: String): DomNode? {
         return try {
-            val root = JSONObject(jsonStr)
-            buildString { appendDomNode(root, 0, this) }
+            parseDomObject(JSONObject(jsonStr))
         } catch (_: Exception) {
-            "Unable to inspect DOM"
+            null
         }
     }
 
-    private fun appendDomNode(node: JSONObject, indent: Int, sb: StringBuilder) {
-        val pad = "  ".repeat(indent)
-        val tag = node.optString("tag", "node")
-        val id = node.optString("id", "").takeIf { it.isNotEmpty() }?.let { "#$it" } ?: ""
-        val cls = node.optString("cls", "").trim().split(" ").filter { it.isNotBlank() }.take(2).joinToString(".") { ".$it" }
-        val text = node.optString("text", "")
-        sb.append("$pad<$tag$id$cls>")
-        if (text.isNotEmpty()) sb.append(" \"$text\"")
-        sb.append("\n")
-        val children = node.optJSONArray("children") ?: return
-        for (i in 0 until children.length()) {
-            appendDomNode(children.getJSONObject(i), indent + 1, sb)
+    private fun parseDomObject(obj: JSONObject): DomNode {
+        val attrsArr = obj.optJSONArray("attrs")
+        val attrs = mutableListOf<Pair<String, String>>()
+        if (attrsArr != null) {
+            for (i in 0 until attrsArr.length()) {
+                val pair = attrsArr.optJSONArray(i) ?: continue
+                attrs.add(pair.optString(0) to pair.optString(1))
+            }
+        }
+        val childrenArr = obj.optJSONArray("children")
+        val children = mutableListOf<DomNode>()
+        if (childrenArr != null) {
+            for (i in 0 until childrenArr.length()) {
+                children.add(parseDomObject(childrenArr.getJSONObject(i)))
+            }
+        }
+        return DomNode(
+            path = obj.optString("path", "0"),
+            tag = obj.optString("tag", "node"),
+            id = obj.optString("id", ""),
+            className = obj.optString("cls", ""),
+            attributes = attrs,
+            textPreview = obj.optString("text", ""),
+            children = children
+        )
+    }
+
+    private fun parseInspectedElement(jsonStr: String): InspectedElement? {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val attrsArr = obj.optJSONArray("attrs")
+            val attrs = mutableListOf<Pair<String, String>>()
+            if (attrsArr != null) {
+                for (i in 0 until attrsArr.length()) {
+                    val pair = attrsArr.optJSONArray(i) ?: continue
+                    attrs.add(pair.optString(0) to pair.optString(1))
+                }
+            }
+            InspectedElement(
+                path = obj.optString("path", ""),
+                tag = obj.optString("tag", ""),
+                id = obj.optString("id", ""),
+                className = obj.optString("cls", ""),
+                attributes = attrs,
+                outerHtml = obj.optString("outerHtml", ""),
+                computedStyles = jsonObjToMap(obj.optJSONObject("styles"))
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseSourcesList(jsonStr: String): List<SourceAsset> {
+        return try {
+            val arr = JSONArray(jsonStr)
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                SourceAsset(
+                    kind = o.optString("kind"),
+                    label = o.optString("label"),
+                    url = o.optString("url"),
+                    inlineContent = o.optString("inlineContent", "")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -437,25 +810,56 @@ class BrowserViewModel : ViewModel() {
         }
     }
 
+    private fun parseAppInfo(jsonStr: String): AppEnvironmentInfo {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val cachesArr = obj.optJSONArray("cacheNames")
+            val caches = if (cachesArr != null) List(cachesArr.length()) { cachesArr.optString(it) } else emptyList()
+            AppEnvironmentInfo(
+                origin = obj.optString("origin"),
+                userAgent = obj.optString("userAgent"),
+                title = obj.optString("title"),
+                serviceWorkers = obj.optInt("serviceWorkers", 0),
+                cacheNames = caches
+            )
+        } catch (_: Exception) {
+            AppEnvironmentInfo()
+        }
+    }
+
     override fun onCleared() {
         webViews.values.forEach { it.destroy() }
         webViews.clear()
+        ioExecutor.shutdownNow()
         super.onCleared()
     }
 
     companion object {
         val DEFAULT_PRESETS = listOf(
             AutomationSnippet(
+                id = "title",
+                name = "Get Page Info & Title",
+                description = "Reads current title, URL, and heading count",
+                code = """
+                    return {
+                      title: document.title,
+                      url: location.href,
+                      headings: document.querySelectorAll('h1,h2,h3').length,
+                      links: document.querySelectorAll('a').length
+                    };
+                """.trimIndent()
+            ),
+            AutomationSnippet(
                 id = "links",
                 name = "Extract All Links",
-                description = "Collects all anchor URLs and labels on the current page",
+                description = "Collects anchor URLs and labels on the current page",
                 code = """
                     const links = Array.from(document.querySelectorAll('a')).map(a => ({
-                      text: a.innerText.trim().slice(0, 40),
+                      text: (a.innerText || '').trim().slice(0, 40),
                       href: a.href
                     }));
                     console.log('Extracted links:', links.length);
-                    return links.slice(0, 15);
+                    return links.slice(0, 20);
                 """.trimIndent()
             ),
             AutomationSnippet(

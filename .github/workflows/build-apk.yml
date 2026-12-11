@@ -30,13 +30,13 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
 
-      - name: Build Debug APK
+      - name: Build Shrunk Release APK
         working-directory: android-project
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleRelease --no-daemon
 
-      - name: Upload Debug APK
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KiteDevBrowser-Debug-APK
-          path: android-project/app/build/outputs/apk/debug/app-debug.apk
+          name: KiteDevBrowser-APK
+          path: android-project/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

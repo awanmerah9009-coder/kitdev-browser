@@ -18,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
@@ -29,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 fun BrowserTopBar(
     urlInput: String,
     onUrlChange: (String) -> Unit,
+    onUrlFocusChanged: (Boolean) -> Unit,
     onNavigate: () -> Unit,
     canGoBack: Boolean,
     canGoForward: Boolean,
@@ -66,34 +67,34 @@ fun BrowserTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            IconButton(onClick = onBack, enabled = canGoBack, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onBack, enabled = canGoBack, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back",
                     tint = if (canGoBack) Color(0xFFE2E8F0) else Color(0xFF475569),
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
 
-            IconButton(onClick = onForward, enabled = canGoForward, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onForward, enabled = canGoForward, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = "Forward",
                     tint = if (canGoForward) Color(0xFFE2E8F0) else Color(0xFF475569),
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
 
-            IconButton(onClick = onReload, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onReload, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
                     contentDescription = if (isLoading) "Stop" else "Reload",
                     tint = Color(0xFFE2E8F0),
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
 
@@ -106,7 +107,7 @@ fun BrowserTopBar(
                 border = BorderStroke(1.dp, Color(0xFF263248))
             ) {
                 Box(
-                    modifier = Modifier.padding(horizontal = 12.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     if (urlInput.isEmpty()) {
@@ -123,7 +124,7 @@ fun BrowserTopBar(
                         cursorBrush = SolidColor(Color(0xFF3B82F6)),
                         textStyle = TextStyle(
                             color = Color(0xFFF1F5F9),
-                            fontSize = 13.sp
+                            fontSize = 12.sp
                         ),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(
@@ -132,18 +133,19 @@ fun BrowserTopBar(
                                 onNavigate()
                             }
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { onUrlFocusChanged(it.isFocused) }
                     )
                 }
             }
 
-            // Tab count button
-            IconButton(onClick = onOpenTabs, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onOpenTabs, modifier = Modifier.size(36.dp)) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = Color.Transparent,
-                    border = BorderStroke(1.6.dp, Color(0xFFCBD5E1)),
-                    modifier = Modifier.size(22.dp)
+                    border = BorderStroke(1.5.dp, Color(0xFFCBD5E1)),
+                    modifier = Modifier.size(21.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
@@ -156,23 +158,21 @@ fun BrowserTopBar(
                 }
             }
 
-            // JS Automation Popup button
-            IconButton(onClick = onOpenAutomation, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onOpenAutomation, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "JS Automation",
                     tint = Color(0xFF38BDF8),
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
 
-            // Sticky DevTools Right Panel toggle
-            IconButton(onClick = onToggleDevTools, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onToggleDevTools, modifier = Modifier.size(36.dp)) {
                 Icon(
-                    imageVector = Icons.Default.Code,
+                    imageVector = DevIcons.Code,
                     contentDescription = "Toggle DevTools",
                     tint = if (isDevToolsOpen) Color(0xFF3B82F6) else Color(0xFFCBD5E1),
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
         }

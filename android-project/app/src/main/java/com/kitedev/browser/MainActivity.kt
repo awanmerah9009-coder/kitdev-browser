@@ -67,6 +67,7 @@ fun KiteDevBrowserApp(viewModel: BrowserViewModel = viewModel()) {
         BrowserTopBar(
             urlInput = viewModel.urlInput,
             onUrlChange = { viewModel.urlInput = it },
+            onUrlFocusChanged = { focused -> viewModel.isUrlBarFocused = focused },
             onNavigate = { viewModel.navigateToInput(viewModel.urlInput) },
             canGoBack = activeTab?.canGoBack == true,
             canGoForward = activeTab?.canGoForward == true,
@@ -87,7 +88,7 @@ fun KiteDevBrowserApp(viewModel: BrowserViewModel = viewModel()) {
                 .weight(1f)
                 .fillMaxSize()
         ) {
-            val maxPanelWidthDp = maxWidth.value * 0.78f
+            val maxPanelWidthDp = maxWidth.value * 0.90f
 
             Row(modifier = Modifier.fillMaxSize()) {
                 Box(
@@ -122,17 +123,37 @@ fun KiteDevBrowserApp(viewModel: BrowserViewModel = viewModel()) {
                         activeSection = viewModel.activeDevToolsSection,
                         consoleLogs = viewModel.consoleLogs[activeTabId].orEmpty(),
                         networkLogs = viewModel.networkLogs[activeTabId].orEmpty(),
-                        domTree = viewModel.domSnapshots[activeTabId].orEmpty(),
+                        networkFilter = viewModel.networkFilter,
+                        selectedNetworkId = viewModel.selectedNetworkId,
+                        domTree = viewModel.domTrees[activeTabId],
+                        inspectedElement = viewModel.inspectedElements[activeTabId],
+                        isPickerActive = viewModel.isPickerActive[activeTabId] ?: false,
+                        sources = viewModel.sourcesByTab[activeTabId].orEmpty(),
+                        selectedSourceTitle = viewModel.selectedSourceTitle,
+                        selectedSourceContent = viewModel.selectedSourceContent,
+                        isLoadingSource = viewModel.isLoadingSource,
                         storageItems = viewModel.storageSnapshots[activeTabId].orEmpty(),
+                        appInfo = viewModel.appInfoByTab[activeTabId] ?: com.kitedev.browser.model.AppEnvironmentInfo(),
+                        appSubTab = viewModel.appSubTab,
                         onResizeDrag = { deltaDp -> viewModel.resizeDevToolsBy(deltaDp, maxPanelWidthDp) },
                         onSelectSection = { section ->
                             viewModel.activeDevToolsSection = section
                             viewModel.refreshDevToolsSnapshots()
                         },
                         onRefreshSnapshots = { viewModel.refreshDevToolsSnapshots() },
+                        onTogglePicker = { viewModel.togglePicker() },
+                        onInspectDomPath = { path -> viewModel.inspectDomPath(path) },
                         onClearConsole = { viewModel.clearConsole() },
-                        onClearNetwork = { viewModel.clearNetwork() },
                         onEvalCommand = { cmd -> viewModel.evaluateConsoleCommand(cmd) },
+                        onSelectSource = { asset -> viewModel.loadSourceAsset(asset) },
+                        onBackFromSource = { viewModel.clearSourcePreview() },
+                        onSelectNetworkFilter = { f -> viewModel.networkFilter = f },
+                        onSelectNetworkEntry = { id -> viewModel.selectedNetworkId = id },
+                        onClearNetwork = { viewModel.clearNetwork() },
+                        onSelectAppSubTab = { st -> viewModel.appSubTab = st },
+                        onSetStorageEntry = { sc, k, v -> viewModel.setStorageEntry(sc, k, v) },
+                        onDeleteStorageEntry = { sc, k -> viewModel.deleteStorageEntry(sc, k) },
+                        onClearAllCookies = { viewModel.clearAllCookies() },
                         onClose = { viewModel.closeDevTools() }
                     )
                 }
